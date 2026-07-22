@@ -22,14 +22,48 @@ HEIGHT = 928
 FRAME_BYTES = WIDTH * HEIGHT * 3 // 2  # 12-bit packed: 2 px = 3 bytes
 
 
-def decode_frame_sum(data: bytes) -> float:
-    """Sečte všechny hodnoty pixelů v jednom snímku (12-bit packed)."""
+BRIGHT_THRESHOLD  = 3500  # ~85 % saturace
+CHANGE_THRESHOLD  = 100   # minimální změna pixelu mezi snímky (nad šumem)
+
+
+def unpack_frame(data: bytes) -> np.ndarray:
+    """Rozbalí 12-bit packed data na uint16 pole pixelů (délka width*height)."""
     arr = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3)
-    # Pixel A: bity 11-4 z byte0, bity 3-0 z horní půlky byte1
-    px_a = (arr[:, 0].astype(np.uint32) << 4) | ((arr[:, 1] >> 4).astype(np.uint32))
-    # Pixel B: bity 11-4 z byte2, bity 3-0 z dolní půlky byte1
-    px_b = (arr[:, 2].astype(np.uint32) << 4) | ((arr[:, 1] & 0x0F).astype(np.uint32))
-    return float(px_a.sum() + px_b.sum())
+    px_a = (arr[:, 0].astype(np.uint16) << 4) | (arr[:, 1] >> 4).astype(np.uint16)
+    px_b = (arr[:, 2].astype(np.uint16) << 4) | (arr[:, 1] & 0x0F).astype(np.uint16)
+    pixels = np.empty(len(px_a) * 2, dtype=np.uint16)
+    pixels[0::2] = px_a
+    pixels[1::2] = px_b
+    return pixels
+
+
+def decode_frame_stats(pixels: np.ndarray,
+                       prev: np.ndarray | None) -> tuple[float, int, float, int, int, float]:
+    """
+    Spočítá statistiky snímku z již rozbalených pixelů. Jediný průchod daty.
+
+    Vrátí (suma, max_pixel, std_pixel, n_bright, n_changed, delta_mean):
+      suma       — součet všech pixelů (globální jas)
+      max_pixel  — maximum (zachytí i osamělý jasný pixel)
+      std_pixel  — std. odchylka (lokální kontrast v rámci snímku)
+      n_bright   — počet pixelů nad BRIGHT_THRESHOLD
+      n_changed  — počet pixelů, kde |snímek - předchozí| > CHANGE_THRESHOLD
+      delta_mean — průměrná abs. změna jasu oproti předchozímu snímku
+    """
+    suma = float(pixels.sum(dtype=np.uint64))
+    mx   = int(pixels.max())
+    std  = float(pixels.std())
+    nb   = int((pixels > BRIGHT_THRESHOLD).sum())
+
+    if prev is not None:
+        abs_diff   = np.abs(pixels.astype(np.int32) - prev.astype(np.int32))
+        n_changed  = int((abs_diff > CHANGE_THRESHOLD).sum())
+        delta_mean = float(abs_diff.mean())
+    else:
+        n_changed  = 0
+        delta_mean = 0.0
+
+    return suma, mx, std, nb, n_changed, delta_mean
 
 
 def process_file(raw_path: Path, dst_folder: Path) -> None:
@@ -41,13 +75,18 @@ def process_file(raw_path: Path, dst_folder: Path) -> None:
 
     with open(raw_path, "rb") as f, open(csv_path, "w", newline="") as csvf:
         writer = csv.writer(csvf)
-        writer.writerow(["snimek", "suma_pixelu"])
+        writer.writerow(["snimek", "suma_pixelu", "max_pixel", "std_pixel",
+                         "n_bright", "n_changed", "delta_mean"])
 
+        prev_pixels = None
         for frame in range(1, n_frames + 1):
             data = f.read(FRAME_BYTES)
             if len(data) < FRAME_BYTES:
                 break
-            writer.writerow([frame, f"{decode_frame_sum(data):.0f}"])
+            pixels = unpack_frame(data)
+            suma, mx, std, nb, nc, dm = decode_frame_stats(pixels, prev_pixels)
+            prev_pixels = pixels
+            writer.writerow([frame, f"{suma:.0f}", mx, f"{std:.2f}", nb, nc, f"{dm:.2f}"])
 
             if frame % 50 == 0:
                 print(f"    snímek {frame}/{n_frames}", end="\r", flush=True)

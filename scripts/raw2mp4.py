@@ -27,13 +27,82 @@ Příklady:
 """
 
 import sys
+import re
 import getopt
 import glob
 import subprocess
 import numpy as np
 import matplotlib.cm as cm
 from matplotlib.colors import LinearSegmentedColormap
+from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
+from datetime import datetime, timedelta
+
+
+# ── Textový overlay ───────────────────────────────────────────────────────────
+
+_FONT_PATHS = [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf',
+    '/usr/share/fonts/truetype/freefont/FreeMono.ttf',
+]
+
+def _load_font(size: int = 16) -> ImageFont.FreeTypeFont:
+    for path in _FONT_PATHS:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+_OVERLAY_FONT = _load_font(16)
+
+
+def parse_filename_time(stem: str) -> datetime | None:
+    """Parsuje čas z názvu souboru ve formátu YYYY-MM-DD_HH-MM-SS_MICROSECONDS."""
+    m = re.match(r'(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_(\d+)', stem)
+    if m:
+        us = min(int(m[7]), 999999)
+        return datetime(int(m[1]), int(m[2]), int(m[3]),
+                        int(m[4]), int(m[5]), int(m[6]), us)
+    return None
+
+
+def _time_str(frame_num: int, n_frames: int,
+              base_dt: datetime | None, frame_us: float) -> str:
+    if base_dt is not None:
+        offset_s = (frame_num - n_frames / 2) * frame_us * 1e-6
+        t = base_dt + timedelta(seconds=offset_s)
+        return t.strftime('%H:%M:%S.') + f'{t.microsecond:06d}'
+    else:
+        return f'{frame_num * frame_us * 1e-6:.5f} s'
+
+
+def draw_overlay(frame_rgb: np.ndarray, frame_num: int, n_frames: int,
+                 base_dt: datetime | None, frame_us: float) -> np.ndarray:
+    """
+    Vlevo dole: číslo snímku.  Vpravo dole na stejné výšce: čas UTC.
+    Bílý text s černým stínem.
+    """
+    h, w = frame_rgb.shape[:2]
+    left  = f'frame {frame_num}'
+    right = _time_str(frame_num, n_frames, base_dt, frame_us)
+    y_pos = h - 22
+
+    img  = Image.fromarray(frame_rgb)
+    draw = ImageDraw.Draw(img)
+
+    # levý text
+    for dx, dy, col in ((1, 1, (0,0,0)), (0, 0, (255,255,255))):
+        draw.text((8 + dx, y_pos + dy), left, fill=col, font=_OVERLAY_FONT)
+
+    # pravý text — zarovnání ke kraji
+    tw = _OVERLAY_FONT.getlength(right)
+    xr = int(w - tw - 8)
+    for dx, dy, col in ((1, 1, (0,0,0)), (0, 0, (255,255,255))):
+        draw.text((xr + dx, y_pos + dy), right, fill=col, font=_OVERLAY_FONT)
+
+    return np.array(img)
 
 
 # ── Colormap LUT ──────────────────────────────────────────────────────────────
@@ -41,20 +110,18 @@ from pathlib import Path
 def make_lut(cmap_name: str) -> np.ndarray:
     """
     256-položková LUT: index → (R, G, B).
-
-    Index 0 je vždy černý (žádná odchylka = tma), zbytek plynule přechází
-    do zvolené colormapy. Funguje pro libovolnou cmap, i ty co nezačínají černou.
+    Index 0 je vždy černý, zbytek plynule přechází do zvolené colormapy.
     """
     base = cm.get_cmap(cmap_name)
     colors = np.vstack([
-        [[0.0, 0.0, 0.0, 1.0]],          # černá pro nulu
-        base(np.linspace(0, 1, 255)),     # plná colormap pro hodnoty 1-255
+        [[0.0, 0.0, 0.0, 1.0]],
+        base(np.linspace(0, 1, 255)),
     ])
     custom = LinearSegmentedColormap.from_list(f'black_{cmap_name}', colors, N=256)
     return (custom(np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
 
 
-_LOG_NORM = 255.0 / np.log1p(1.0)  # = 255 / log(2)
+_LOG_NORM = 255.0 / np.log1p(1.0)
 
 
 def log_colorize(frame_u16: np.ndarray, lut: np.ndarray) -> np.ndarray:
@@ -67,9 +134,7 @@ def log_colorize(frame_u16: np.ndarray, lut: np.ndarray) -> np.ndarray:
 def log_colorize_diff(diff_f32: np.ndarray, lut: np.ndarray, scale: float) -> np.ndarray:
     """
     Kladný float diff → (H, W, 3) RGB v log škále.
-
-    scale = background.mean(): 1 % nárůstu nad pozadí bude viditelný,
-    100 % nárůstu dosáhne ~160/255, záblesk 10× pozadí → plná barva.
+    scale = background.mean(): 1 % nárůstu bude viditelný, 10× pozadí → plná barva.
     """
     normalized = np.clip(diff_f32, 0, None) / (scale + 1e-9)
     idx = (np.log1p(normalized) * _LOG_NORM).clip(0, 255).astype(np.uint8)
@@ -105,14 +170,7 @@ def read_frame_12bit(f, n_pixels):
 # ── První průchod ─────────────────────────────────────────────────────────────
 
 def first_pass(input_file, width, height, packed, need_background=False):
-    """
-    Přečte všechny snímky jednou.
-
-    Vrátí:
-      brightnesses  – float32 pole průměrných jasů (jeden prvek / snímek)
-      background    – float32 (height × width) per-pixel průměr, nebo None
-      n_frames      – počet snímků
-    """
+    """Přečte všechny snímky, vrátí jasovou křivku a volitelně pozadí."""
     n_pixels = width * height
     read_fn = read_frame_12bit if packed else read_frame_16bit
     brightnesses = []
@@ -138,33 +196,28 @@ def first_pass(input_file, width, height, packed, need_background=False):
 def make_lc_strip(brightnesses, width, strip_height):
     """Předrenderuje pozadí jasové křivky jako (strip_height × width × 3) RGB."""
     bg = np.full((strip_height, width, 3), [20, 20, 20], dtype=np.uint8)
-
     n = len(brightnesses)
     b_log = np.log1p(brightnesses / 65535.0)
     b_min, b_max = b_log.min(), b_log.max()
     b_norm = (b_log - b_min) / max(b_max - b_min, 1e-9)
-
     margin = 6
     x_coords = np.arange(width)
     fi = x_coords * (n - 1) / max(width - 1, 1)
     fi0 = fi.astype(int).clip(0, n - 1)
     fi1 = (fi0 + 1).clip(0, n - 1)
     b_interp = b_norm[fi0] * (1 - (fi - fi0)) + b_norm[fi1] * (fi - fi0)
-
     y_coords = ((1 - b_interp) * (strip_height - 2 * margin) + margin).astype(int)
     y_coords = y_coords.clip(0, strip_height - 1)
-
     curve_color = np.array([0, 210, 90], dtype=np.uint8)
     for dy in (-1, 0, 1):
         bg[(y_coords + dy).clip(0, strip_height - 1), x_coords] = curve_color
-
     return bg
 
 
 # ── Hlavní převod ─────────────────────────────────────────────────────────────
 
 def convert(input_file, width, height, packed, fps, crf,
-            lut=None, lc=False, strip_height=80, bg_sub=False):
+            lut=None, lc=False, strip_height=80, bg_sub=False, frame_us=None):
     output_file = input_file.with_suffix('.mp4')
     n_pixels = width * height
     read_fn = read_frame_12bit if packed else read_frame_16bit
@@ -172,11 +225,14 @@ def convert(input_file, width, height, packed, fps, crf,
 
     print(f'\n[{input_file.name}] → {output_file.name}')
 
-    # ── První průchod (pokud potřeba) ─────────────────────────────────────────
+    # Počet snímků ze velikosti souboru (pro výpočet středu = timestamp v názvu)
+    frame_bytes = width * height * 3 // 2 if packed else width * height * 2
+    n_frames = input_file.stat().st_size // frame_bytes
+    base_dt = parse_filename_time(input_file.stem)
+
     lc_strip = None
     background = None
     bg_scale = None
-    n_frames = None
 
     if lc or bg_sub:
         print('  [1/2] první průchod...', end='', flush=True)
@@ -186,7 +242,7 @@ def convert(input_file, width, height, packed, fps, crf,
             lc_strip = make_lc_strip(brightnesses, width, strip_height)
         if bg_sub:
             bg_scale = float(background.mean())
-        print(f' {n_frames} snímků, bg={bg_scale:.0f}' if bg_sub else f' {n_frames} snímků')
+        print(f' {n_frames} snímků' + (f', bg={bg_scale:.0f}' if bg_sub else ''))
 
     needs_rgb = color_mode or bg_sub or lc
     out_height = height + strip_height if lc else height
@@ -206,7 +262,6 @@ def convert(input_file, width, height, packed, fps, crf,
         str(output_file)
     ], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    # ── Druhý průchod ─────────────────────────────────────────────────────────
     frame_num = 0
     with open(input_file, 'rb') as f:
         while True:
@@ -216,7 +271,6 @@ def convert(input_file, width, height, packed, fps, crf,
 
             frame_2d = frame.reshape(height, width)
 
-            # Výpočet RGB části videa
             if bg_sub:
                 diff = frame_2d.astype(np.float32) - background
                 video_part = log_colorize_diff(diff, lut, bg_scale)
@@ -232,7 +286,8 @@ def convert(input_file, width, height, packed, fps, crf,
                     print(f'\r  {frame_num} snímků...', end='', flush=True)
                 continue
 
-            # Přidání jasové křivky s kurzorem
+            video_part = draw_overlay(video_part, frame_num, n_frames, base_dt, frame_us)
+
             if lc:
                 x_cur = int(frame_num * (width - 1) / max((n_frames or 1) - 1, 1))
                 saved_col = lc_strip[:, x_cur].copy()
@@ -269,12 +324,13 @@ def main():
     cmap_name = 'inferno'
     lc = False
     bg_sub = False
+    frame_us = 620.090946672179  # µs/frame — výchozí pro Chronos 1.4 @ 928×928
 
     try:
         opts, args = getopt.getopt(sys.argv[1:], 'pw:l:h:r:q:CLB',
                                    ['packed', 'width=', 'length=', 'height=',
                                     'fps=', 'crf=', 'false-color', 'cmap=',
-                                    'lightcurve', 'bg-sub'])
+                                    'lightcurve', 'bg-sub', 'frame-us='])
     except getopt.error as e:
         print(f'Chyba: {e}', file=sys.stderr)
         sys.exit(1)
@@ -299,14 +355,13 @@ def main():
             lc = True
         elif o in ('-B', '--bg-sub'):
             bg_sub = True
+            false_color = True
+        elif o == '--frame-us':
+            frame_us = float(a)
 
     if not args or width is None or height is None:
         print(__doc__, file=sys.stderr)
         sys.exit(1)
-
-    # bg-sub vždy potřebuje colormap — použij inferno jako default
-    if bg_sub:
-        false_color = True
 
     lut = make_lut(cmap_name) if false_color else None
 
@@ -337,7 +392,7 @@ def main():
     errors = 0
     for i, path in enumerate(input_files, 1):
         print(f'[{i}/{len(input_files)}]', end=' ')
-        ret = convert(path, width, height, packed, fps, crf, lut, lc, bg_sub=bg_sub)
+        ret = convert(path, width, height, packed, fps, crf, lut, lc, bg_sub=bg_sub, frame_us=frame_us)
         if ret != 0:
             errors += 1
 
