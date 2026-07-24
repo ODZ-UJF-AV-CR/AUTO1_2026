@@ -20,10 +20,22 @@ Přepínače:
   --cmap NÁZEV         Colormap (inferno, plasma, hot, viridis, …; výchozí: inferno)
   -B / --bg-sub        Odečti průměrné pozadí (per-pixel temporální průměr)
   -L / --lightcurve    Přidá jasovou křivku s kurzorem pod video
+  --lc-skip N          Počet úvodních (přepálených) snímků vyloučených
+                        z výpočtu rozsahu osy Y jasové křivky (výchozí: 10)
+  --ref-time T         Absolutní čas (ISO nebo unix timestamp) přiřazený
+                        snímku --ref-frame; časy ostatních snímků (i výstupní
+                        název podle 1. snímku) se od něj dopočítají přes
+                        --frame-us. Bez zadání zůstává čas i název podle
+                        jména vstupního souboru jako doteď.
+  --ref-frame N        Index snímku, ke kterému se vztahuje --ref-time
+                        (výchozí: 0 = první snímek).
 
 Příklady:
   python3 raw2mp4_luma.py -w 928 -l 928 -p --cmap plasma -B -L vstup.raw
   python3 raw2mp4_luma.py -w 928 -l 928 -p -B -L '*.raw'
+  # snímek 500 videa odpovídá reálnému času 10:33:12.500000 UTC
+  python3 raw2mp4_luma.py -w 928 -l 928 -p -B -L \\
+      --ref-time "2026-07-01T10:33:12.500000+00:00" --ref-frame 500 vstup.raw
 """
 
 import sys
@@ -32,11 +44,11 @@ import getopt
 import glob
 import subprocess
 import numpy as np
-import matplotlib.cm as cm
+import matplotlib as mpl
 from matplotlib.colors import LinearSegmentedColormap
 from PIL import Image, ImageDraw, ImageFont
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 
 
 # ── Textový overlay ───────────────────────────────────────────────────────────
@@ -58,14 +70,44 @@ def _load_font(size: int = 16) -> ImageFont.FreeTypeFont:
 _OVERLAY_FONT = _load_font(16)
 
 
+_FNAME_TIME_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_(\d+)')
+
+
 def parse_filename_time(stem: str) -> datetime | None:
     """Parsuje čas z názvu souboru ve formátu YYYY-MM-DD_HH-MM-SS_MICROSECONDS."""
-    m = re.match(r'(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_(\d+)', stem)
+    m = _FNAME_TIME_RE.match(stem)
     if m:
         us = min(int(m[7]), 999999)
         return datetime(int(m[1]), int(m[2]), int(m[3]),
                         int(m[4]), int(m[5]), int(m[6]), us)
     return None
+
+
+def format_output_name(orig_stem: str, dt: datetime) -> str:
+    """
+    Sestaví jméno výstupu (bez přípony) z absolutního času, ve stejném
+    formátu YYYY-MM-DD_HH-MM-SS_MICROSECONDS jako vstupní soubory. Případný
+    zbytek původního jména za časovou značkou (např. '-lightning') se zachová.
+    """
+    m = _FNAME_TIME_RE.match(orig_stem)
+    suffix = orig_stem[m.end():] if m else ''
+    stamp = (f'{dt.year:04d}-{dt.month:02d}-{dt.day:02d}_'
+             f'{dt.hour:02d}-{dt.minute:02d}-{dt.second:02d}_{dt.microsecond:06d}')
+    return stamp + suffix
+
+
+def parse_time_arg(s: str) -> datetime:
+    """
+    ISO string nebo unix timestamp → naive datetime (UTC bez tzinfo),
+    konzistentně s parse_filename_time.
+    """
+    try:
+        return datetime.fromtimestamp(float(s), tz=timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
 
 
 def _time_str(frame_num: int, n_frames: int,
@@ -114,7 +156,7 @@ def draw_overlay_yuv(y: np.ndarray, cb: np.ndarray, cr: np.ndarray,
 
 def make_lut(cmap_name: str) -> np.ndarray:
     """256-položková RGB LUT. Index 0 = černá, zbytek = zvolená colormap."""
-    base = cm.get_cmap(cmap_name)
+    base = mpl.colormaps[cmap_name]
     colors = np.vstack([
         [[0.0, 0.0, 0.0, 1.0]],
         base(np.linspace(0, 1, 255)),
@@ -225,40 +267,67 @@ def first_pass(input_file, width, height, packed, need_background=False):
 
 # ── Jasová křivka ─────────────────────────────────────────────────────────────
 
-def make_lc_strip(brightnesses, width, strip_height):
-    """Předrenderuje pozadí jasové křivky jako (strip_height × width × 3) RGB."""
-    bg = np.full((strip_height, width, 3), [20, 20, 20], dtype=np.uint8)
+def make_lc_strip(brightnesses, width, strip_height, skip_frames=10):
+    """
+    Předrenderuje pozadí jasové křivky jako (strip_height × width × 3) RGB.
+
+    Čára se kreslí přes všechny snímky (ne po převzorkování na šířku pásu),
+    takže i krátký záblesk mezi dvěma sousedními sloupci pixelů zůstane
+    vidět jako součást spojnice, místo aby zanikl při resamplingu.
+
+    Rozsah osy Y (b_min/b_max) se počítá bez prvních `skip_frames` snímků —
+    ty bývají u Chronosu přepálené (auto-expozice se teprve ustaluje) a
+    jinak by samy natáhly škálu tak, že zbytek křivky splácne k nule.
+    Přepálené snímky se i tak vykreslí, jen se ořežou na horní okraj pásu.
+    """
     n = len(brightnesses)
     b_log = np.log1p(brightnesses / 65535.0)
-    b_min, b_max = b_log.min(), b_log.max()
-    b_norm = (b_log - b_min) / max(b_max - b_min, 1e-9)
+    ref = b_log[skip_frames:] if n > skip_frames else b_log
+    b_min, b_max = ref.min(), ref.max()
+    b_norm = ((b_log - b_min) / max(b_max - b_min, 1e-9)).clip(0, 1)
+
     margin = 6
-    x_coords = np.arange(width)
-    fi = x_coords * (n - 1) / max(width - 1, 1)
-    fi0 = fi.astype(int).clip(0, n - 1)
-    fi1 = (fi0 + 1).clip(0, n - 1)
-    b_interp = b_norm[fi0] * (1 - (fi - fi0)) + b_norm[fi1] * (fi - fi0)
-    y_coords = ((1 - b_interp) * (strip_height - 2 * margin) + margin).astype(int)
-    y_coords = y_coords.clip(0, strip_height - 1)
-    curve_color = np.array([0, 210, 90], dtype=np.uint8)
-    for dy in (-1, 0, 1):
-        bg[(y_coords + dy).clip(0, strip_height - 1), x_coords] = curve_color
-    return bg
+    x_coords = np.arange(n) * (width - 1) / max(n - 1, 1)
+    y_coords = (1 - b_norm) * (strip_height - 2 * margin) + margin
+
+    img = Image.new('RGB', (width, strip_height), (20, 20, 20))
+    draw = ImageDraw.Draw(img)
+    points = list(zip(x_coords.tolist(), y_coords.tolist()))
+    if len(points) > 1:
+        draw.line(points, fill=(0, 210, 90), width=3)
+    elif points:
+        draw.point(points, fill=(0, 210, 90))
+
+    return np.array(img)
 
 
 # ── Hlavní převod ─────────────────────────────────────────────────────────────
 
 def convert(input_file, width, height, packed, fps, crf,
-            cb_lut, cr_lut, lc=False, strip_height=80, bg_sub=False, frame_us=None):
-    output_file = input_file.with_suffix('.mp4')
+            cb_lut, cr_lut, lc=False, strip_height=80, bg_sub=False, frame_us=None,
+            lc_skip=10, ref_time=None, ref_frame=0):
     n_pixels = width * height
     read_fn = read_frame_12bit if packed else read_frame_16bit
-
-    print(f'\n[{input_file.name}] → {output_file.name}')
 
     frame_bytes = width * height * 3 // 2 if packed else width * height * 2
     n_frames = input_file.stat().st_size // frame_bytes
     base_dt = parse_filename_time(input_file.stem)
+
+    frame0_dt = None
+    if ref_time is not None:
+        # absolutní čas přiřazený snímku ref_frame → dopočítej čas snímku 0
+        # a z něj (přes stejnou konvenci prostředního snímku) i base_dt pro overlay
+        ref_dt = parse_time_arg(ref_time)
+        frame0_dt = ref_dt - timedelta(seconds=ref_frame * frame_us * 1e-6)
+        base_dt = frame0_dt + timedelta(seconds=(n_frames / 2) * frame_us * 1e-6)
+
+    if frame0_dt is not None:
+        # výstup pojmenuj podle (dopočteného) času prvního snímku
+        output_file = input_file.with_name(format_output_name(input_file.stem, frame0_dt) + '.mp4')
+    else:
+        output_file = input_file.with_suffix('.mp4')
+
+    print(f'\n[{input_file.name}] → {output_file.name}')
 
     lc_strip = None
     background = None
@@ -269,7 +338,7 @@ def convert(input_file, width, height, packed, fps, crf,
         brightnesses, background, n_frames = first_pass(
             input_file, width, height, packed, need_background=bg_sub)
         if lc:
-            lc_strip = make_lc_strip(brightnesses, width, strip_height)
+            lc_strip = make_lc_strip(brightnesses, width, strip_height, skip_frames=lc_skip)
         if bg_sub:
             bg_scale = float(background.mean())
         print(f' {n_frames} snímků' + (f', bg={bg_scale:.0f}' if bg_sub else ''))
@@ -337,14 +406,17 @@ def main():
     packed = False
     cmap_name = 'inferno'
     lc = False
+    lc_skip = 10
     bg_sub = False
     frame_us = 620.090946672179  # µs/frame — výchozí pro Chronos 1.4 @ 928×928
+    ref_time = None
+    ref_frame = 0
 
     try:
         opts, args = getopt.getopt(sys.argv[1:], 'pw:l:h:r:q:LB',
                                    ['packed', 'width=', 'length=', 'height=',
                                     'fps=', 'crf=', 'cmap=', 'lightcurve', 'bg-sub',
-                                    'frame-us='])
+                                    'frame-us=', 'lc-skip=', 'ref-time=', 'ref-frame='])
     except getopt.error as e:
         print(f'Chyba: {e}', file=sys.stderr)
         sys.exit(1)
@@ -368,6 +440,12 @@ def main():
             bg_sub = True
         elif o == '--frame-us':
             frame_us = float(a)
+        elif o == '--lc-skip':
+            lc_skip = int(a)
+        elif o == '--ref-time':
+            ref_time = a
+        elif o == '--ref-frame':
+            ref_frame = int(a)
 
     if not args or width is None or height is None:
         print(__doc__, file=sys.stderr)
@@ -393,6 +471,9 @@ def main():
         flags.insert(0, 'bg-subtraction')
     if lc:
         flags.append('jasová křivka')
+    if ref_time is not None:
+        flags.append(f'referenční čas: snímek {ref_frame} = {ref_time} '
+                     f'(výstup pojmenován podle 1. snímku)')
 
     print(f'Nalezeno {len(input_files)} soubor(ů), {width}×{height}, '
           f'{"12-bit packed" if packed else "16-bit"}, {fps} fps, CRF {crf}'
@@ -402,7 +483,8 @@ def main():
     for i, path in enumerate(input_files, 1):
         print(f'[{i}/{len(input_files)}]', end=' ')
         ret = convert(path, width, height, packed, fps, crf,
-                      cb_lut, cr_lut, lc, bg_sub=bg_sub, frame_us=frame_us)
+                      cb_lut, cr_lut, lc, bg_sub=bg_sub, frame_us=frame_us, lc_skip=lc_skip,
+                      ref_time=ref_time, ref_frame=ref_frame)
         if ret != 0:
             errors += 1
 
