@@ -23,12 +23,19 @@ Přepínače:
   --lc-skip N          Počet úvodních (přepálených) snímků vyloučených
                         z výpočtu rozsahu osy Y jasové křivky (výchozí: 10)
   --ref-time T         Absolutní čas (ISO nebo unix timestamp) přiřazený
-                        snímku --ref-frame; časy ostatních snímků (i výstupní
-                        název podle 1. snímku) se od něj dopočítají přes
-                        --frame-us. Bez zadání zůstává čas i název podle
-                        jména vstupního souboru jako doteď.
-  --ref-frame N        Index snímku, ke kterému se vztahuje --ref-time
-                        (výchozí: 0 = první snímek).
+                        snímku --ref-frame (bez zadání --ref-frame = prostřední
+                        snímek); časy ostatních snímků (i výstupní název podle
+                        prostředního snímku — stejná konvence jako u vstupu)
+                        se od něj dopočítají přes --frame-us. Bez zadání
+                        --ref-time zůstává čas i název podle jména vstupního
+                        souboru jako doteď.
+  --ref-frame N        Index snímku, ke kterému se vztahuje --ref-time. Když
+                        je zadán SAMOTNÝ (bez --ref-time), znamená to, že čas
+                        z názvu souboru platí pro snímek N, ne pro prostřední
+                        jako jinak — výstupní název se podle toho přepočítá.
+  --gamma G            Gamma korekce jasu před log-škálováním, G < 1 zesvětlí
+                        stíny (výchozí: 0.5). G = 1.0 = beze změny (původní
+                        chování).
 
 Příklady:
   python3 raw2mp4_luma.py -w 928 -l 928 -p --cmap plasma -B -L vstup.raw
@@ -36,6 +43,8 @@ Příklady:
   # snímek 500 videa odpovídá reálnému času 10:33:12.500000 UTC
   python3 raw2mp4_luma.py -w 928 -l 928 -p -B -L \\
       --ref-time "2026-07-01T10:33:12.500000+00:00" --ref-frame 500 vstup.raw
+  # čas z názvu souboru ve skutečnosti platí pro snímek 500, ne pro prostřední
+  python3 raw2mp4_luma.py -w 928 -l 928 -p -B -L --ref-frame 500 vstup.raw
 """
 
 import sys
@@ -181,17 +190,24 @@ def make_cbcr_luts(lut_rgb: np.ndarray):
 _LOG_NORM = 255.0 / np.log1p(1.0)
 
 
-def render_yuv_planes(frame_2d, cb_lut, cr_lut, bg=None, bg_scale=None):
+def render_yuv_planes(frame_2d, cb_lut, cr_lut, bg=None, bg_scale=None, gamma=1.0):
     """
     Vrátí (Y, Cb, Cr) jako (H, W) uint8 pole.
 
     Y  = log-škálovaný naměřený signál — jas odpovídá datům.
     Cb/Cr = barva z colormapy přes předpočítané LUT.
+
+    gamma < 1 zesvětlí stíny (normalized ** gamma před log1p) — na tmavé
+    noční scéně bez toho log1p samo o sobě natlačí většinu obrazu blízko
+    k nule. gamma = 1.0 nemění nic (výchozí chování).
     """
     if bg is not None:
         normalized = np.clip(frame_2d.astype(np.float32) - bg, 0, None) / (bg_scale + 1e-9)
     else:
         normalized = frame_2d.astype(np.float32) / 65535.0
+
+    if gamma != 1.0:
+        normalized = np.power(normalized, gamma, dtype=np.float32)
 
     y = (np.log1p(normalized) * _LOG_NORM).clip(0, 255).astype(np.uint8)
     cb = cb_lut[y]
@@ -305,7 +321,7 @@ def make_lc_strip(brightnesses, width, strip_height, skip_frames=10):
 
 def convert(input_file, width, height, packed, fps, crf,
             cb_lut, cr_lut, lc=False, strip_height=80, bg_sub=False, frame_us=None,
-            lc_skip=10, ref_time=None, ref_frame=0):
+            lc_skip=10, ref_time=None, ref_frame=None, gamma=1.0):
     n_pixels = width * height
     read_fn = read_frame_12bit if packed else read_frame_16bit
 
@@ -313,17 +329,25 @@ def convert(input_file, width, height, packed, fps, crf,
     n_frames = input_file.stat().st_size // frame_bytes
     base_dt = parse_filename_time(input_file.stem)
 
-    frame0_dt = None
     if ref_time is not None:
-        # absolutní čas přiřazený snímku ref_frame → dopočítej čas snímku 0
-        # a z něj (přes stejnou konvenci prostředního snímku) i base_dt pro overlay
+        # absolutní čas přiřazený snímku ref_frame (bez zadání = prostřední
+        # snímek) → dopočítej čas prostředního snímku (base_dt), stejná
+        # konvence jako u názvu bez korekce
         ref_dt = parse_time_arg(ref_time)
-        frame0_dt = ref_dt - timedelta(seconds=ref_frame * frame_us * 1e-6)
+        rf = ref_frame if ref_frame is not None else n_frames / 2
+        frame0_dt = ref_dt - timedelta(seconds=rf * frame_us * 1e-6)
         base_dt = frame0_dt + timedelta(seconds=(n_frames / 2) * frame_us * 1e-6)
-
-    if frame0_dt is not None:
-        # výstup pojmenuj podle (dopočteného) času prvního snímku
-        output_file = input_file.with_name(format_output_name(input_file.stem, frame0_dt) + '.mp4')
+        output_file = input_file.with_name(format_output_name(input_file.stem, base_dt) + '.mp4')
+    elif ref_frame is not None:
+        # --ref-time nezadáno: čas z názvu souboru platí pro snímek ref_frame
+        # (ne pro prostřední, jako jinak) → dopočítej opravený prostřední snímek
+        if base_dt is None:
+            print(f'Chyba: z názvu souboru "{input_file.name}" se nepodařilo rozparsovat čas '
+                  f'potřebný pro --ref-frame.', file=sys.stderr)
+            return 1
+        frame0_dt = base_dt - timedelta(seconds=ref_frame * frame_us * 1e-6)
+        base_dt = frame0_dt + timedelta(seconds=(n_frames / 2) * frame_us * 1e-6)
+        output_file = input_file.with_name(format_output_name(input_file.stem, base_dt) + '.mp4')
     else:
         output_file = input_file.with_suffix('.mp4')
 
@@ -367,7 +391,7 @@ def convert(input_file, width, height, packed, fps, crf,
                 break
 
             frame_2d = frame.reshape(height, width)
-            y, cb, cr = render_yuv_planes(frame_2d, cb_lut, cr_lut, background, bg_scale)
+            y, cb, cr = render_yuv_planes(frame_2d, cb_lut, cr_lut, background, bg_scale, gamma)
 
             y, cb, cr = draw_overlay_yuv(y, cb, cr, frame_num, n_frames, base_dt, frame_us)
 
@@ -410,13 +434,15 @@ def main():
     bg_sub = False
     frame_us = 620.090946672179  # µs/frame — výchozí pro Chronos 1.4 @ 928×928
     ref_time = None
-    ref_frame = 0
+    ref_frame = None
+    gamma = 0.5
 
     try:
         opts, args = getopt.getopt(sys.argv[1:], 'pw:l:h:r:q:LB',
                                    ['packed', 'width=', 'length=', 'height=',
                                     'fps=', 'crf=', 'cmap=', 'lightcurve', 'bg-sub',
-                                    'frame-us=', 'lc-skip=', 'ref-time=', 'ref-frame='])
+                                    'frame-us=', 'lc-skip=', 'ref-time=', 'ref-frame=',
+                                    'gamma='])
     except getopt.error as e:
         print(f'Chyba: {e}', file=sys.stderr)
         sys.exit(1)
@@ -446,6 +472,8 @@ def main():
             ref_time = a
         elif o == '--ref-frame':
             ref_frame = int(a)
+        elif o == '--gamma':
+            gamma = float(a)
 
     if not args or width is None or height is None:
         print(__doc__, file=sys.stderr)
@@ -472,8 +500,14 @@ def main():
     if lc:
         flags.append('jasová křivka')
     if ref_time is not None:
-        flags.append(f'referenční čas: snímek {ref_frame} = {ref_time} '
-                     f'(výstup pojmenován podle 1. snímku)')
+        rf_desc = ref_frame if ref_frame is not None else 'prostřední'
+        flags.append(f'referenční čas: snímek {rf_desc} = {ref_time} '
+                     f'(výstup pojmenován podle prostředního snímku)')
+    elif ref_frame is not None:
+        flags.append(f'čas z názvu souboru platí pro snímek {ref_frame} '
+                     f'(výstup pojmenován podle prostředního snímku)')
+    if gamma != 1.0:
+        flags.append(f'gamma {gamma}')
 
     print(f'Nalezeno {len(input_files)} soubor(ů), {width}×{height}, '
           f'{"12-bit packed" if packed else "16-bit"}, {fps} fps, CRF {crf}'
@@ -484,7 +518,7 @@ def main():
         print(f'[{i}/{len(input_files)}]', end=' ')
         ret = convert(path, width, height, packed, fps, crf,
                       cb_lut, cr_lut, lc, bg_sub=bg_sub, frame_us=frame_us, lc_skip=lc_skip,
-                      ref_time=ref_time, ref_frame=ref_frame)
+                      ref_time=ref_time, ref_frame=ref_frame, gamma=gamma)
         if ret != 0:
             errors += 1
 
