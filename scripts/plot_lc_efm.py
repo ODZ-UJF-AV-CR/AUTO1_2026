@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-plot_lc_efm.py — vykreslí do jednoho grafu jasovou křivku z Chronos RAW
-souboru spolu s odpovídajícím úsekem dat z EFM logu (sdílená časová osa,
-jasová křivka na levé ose Y, EFM na pravé). Fázové referenční body EFM
-(viz EFM_csv.py) se vykreslí jinou barvou navrch.
+plot_lc_efm_OLD.py — vykreslí do jednoho grafu jasovou křivku z Chronos RAW
+souboru spolu s odpovídajícím úsekem dat z EFM logu ze staršího typu
+mlýnku (OLD). Sdílená časová osa, jasová křivka na levé ose Y, EFM na
+pravé. Fázový referenční bod EFM (viz EFM_csv_OLD.py) se vykreslí jinou
+barvou navrch.
 
-Tato verze je pro NEW (THUNDERMILL) mlýnek — 3 periody/řádek. Pro starší
-typ mlýnku (1 perioda/řádek) použij plot_lc_efm_OLD.py.
+OLD mlýnek má 1 periodu na řádek (40 vzorků/řádek) — na rozdíl od
+novějšího typu, viz plot_lc_efm.py (3 periody/řádek).
 
 Reálný čas snímků RAW souboru se odvodí z časové značky v názvu (jako
 u raw2mp4_luma.py / add_efm_strip.py — název odpovídá prostřednímu snímku),
@@ -17,7 +18,7 @@ nebo přes --ref-time/--ref-frame. Z EFM logu se vykousne odpovídající
 jen omezí zobrazené okno (přiblížení), nic nepřepočítávají.
 
 Použití:
-  python3 plot_lc_efm.py -w SIRKA -l VYSKA [-p] RAW_SOUBOR EFM_LOG [přepínače]
+  python3 plot_lc_efm_OLD.py -w SIRKA -l VYSKA [-p] RAW_SOUBOR EFM_LOG [přepínače]
 
 Přepínače:
   -p / --packed        12-bit packed vstup (výchozí: 16-bit)
@@ -36,9 +37,9 @@ Přepínače:
   --end T              Konec zobrazeného okna (Unix ts nebo ISO).
 
 Příklad:
-  python3 plot_lc_efm.py -w 928 -l 928 -p \\
+  python3 plot_lc_efm_OLD.py -w 928 -l 928 -p \\
       "/media/kakl/Seagate Basic/AUTO1/0701_bourka_sobeslav/chronos/2026-07-01_10-33-12_287996-lightning.raw" \\
-      "/media/kakl/Seagate Basic/AUTO1/0701_bourka_sobeslav/efm/0701_sobeslav.log"
+      "/media/kakl/Seagate Basic/AUTO1/0719_bourka_D3/efm/20260719_090456_sobeslav.log"
 """
 
 import sys
@@ -52,8 +53,8 @@ from datetime import datetime, timezone, timedelta
 import raw2mp4_luma as r2m
 import add_efm_strip as aes
 
-# NEW (THUNDERMILL) mlýnek: 3 periody/řádek, perioda 37 vzorků (viz EFM_csv.py)
-PHASE_INDICES = [16, 16 + 37, 16 + 2 * 37]
+# OLD mlýnek: 1 perioda/řádek (viz EFM_csv_OLD.py)
+PHASE_INDICES = [10]
 
 
 def main():
@@ -132,9 +133,9 @@ def main():
     ax1.set_zorder(ax2.get_zorder() - 1)  # EFM (ax2) v popředí, jasová křivka (ax1) v pozadí
     ax1.patch.set_visible(False)
 
-    ax1.plot(lc_dt, lc_log, color='gray', alpha=0.5, linewidth=1.2, label='Jasová křivka (log)')
+    ax1.plot(lc_dt, lc_log, color='gray', alpha=0.5, linewidth=1.2, label='Light intensity (log)')
     ax1.set_xlabel('UTC time')
-    ax1.set_ylabel('log1p(jas / 65535)', color='gray')
+    ax1.set_ylabel('log1pix(Brightness / 65535)', color='gray')
     ax1.tick_params(axis='y', labelcolor='gray')
     ax1.grid(True, alpha=0.3)
 
@@ -144,7 +145,7 @@ def main():
     if len(highlight_idx) > 0:
         ax2.plot(wave_dt[highlight_idx], wave[highlight_idx],
                  '-', color='black', linewidth=1,
-                 label=f'EFM fáze (idx={PHASE_INDICES})')
+                 label=f'EFM phase (idx={PHASE_INDICES})')
 
     ax1.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S.%f'))
     fig.autofmt_xdate()
