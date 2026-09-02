@@ -65,8 +65,9 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 
-# NEW (THUNDERMILL) mlýnek: 3 periody/řádek, perioda 37 vzorků (viz EFM_csv.py)
-PHASE_INDICES = [16, 16 + 37, 16 + 2 * 37]
+# NEW (THUNDERMILL) mlýnek: 3 periody/řádek, perioda ~37 vzorků (viz EFM_csv.py)
+N_PHASES = 3
+FIRST_IDX = 16
 
 _FNAME_TIME_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_(\d+)')
 
@@ -120,12 +121,47 @@ def probe_video(path: Path):
     return int(info['width']), int(info['height']), int(info['nb_read_frames']), fps
 
 
-def load_efm_window(log_path: Path, t_start: float, t_end: float, phase_indices=()):
+def compute_fast_component(row_samples, row_offset, n_total):
     """
-    Načte EFM log a vrátí (wave_ts, wave, highlight_idx) — unix timestampy
-    a hodnoty vzorků v okně [t_start, t_end], plus indexy do wave/wave_ts
-    odpovídající fázovým referenčním bodům (viz phase_indices, stejný
-    princip jako v EFM_csv.py).
+    Rozdíl mezi každou periodou (řádkem) a tou předchozí, obě přeškálované
+    na společnou fázovou osu 0..1 (lineární interpolace) — zvýrazní rychlé
+    lokální odchylky (výboje) nezávisle na tvaru periody (nemusí být
+    sinusoida) a odolně vůči kolísání její délky (viz row_lens v
+    load_efm_window). Skutečné rychlé události naruší podobnost mezi
+    sousedními cykly a zůstanou jako špičky; opakující se tvar periody
+    samotné se odečte pryč. Stejný princip jako v EFM_csv_preview_OLD.py.
+    """
+    fast = np.zeros(n_total, dtype=np.float64)
+    prev_row = None
+    for i, samples in enumerate(row_samples):
+        cur = np.asarray(samples, dtype=np.float64)
+        if prev_row is not None and len(prev_row) > 1 and len(cur) > 1:
+            phase_prev = np.linspace(0, 1, len(prev_row))
+            phase_cur = np.linspace(0, 1, len(cur))
+            prev_resampled = np.interp(phase_cur, phase_prev, prev_row)
+            fast[row_offset[i]:row_offset[i] + len(cur)] = cur - prev_resampled
+        prev_row = cur
+    return fast
+
+
+def load_efm_window(log_path: Path, t_start: float, t_end: float, n_phases=1, first_idx=0,
+                     compute_fast=False, efm_offset=0.0):
+    """
+    Načte EFM log a vrátí (wave_ts, wave, highlight_idx, fast) — unix
+    timestampy a hodnoty vzorků v okně [t_start, t_end], indexy do
+    wave/wave_ts odpovídající fázovým referenčním bodům, a volitelně (viz
+    compute_fast) "fast" složku waveformu s odečtenou periodickou složkou
+    mlýnku (viz compute_fast_component) — jinak None.
+
+    efm_offset [s] opraví systematickou chybu hodin mlýnku ještě před
+    filtrací na [t_start, t_end] a před lineárním fitem — je to oprava
+    "na vstupu", na kterou se pak nabalují všechny další (kamerové)
+    posuny; volající si ji musí sám převést z ms na s.
+
+    Fázový referenční bod je vzorek first_idx v každé z n_phases period v
+    daném řádku (perioda = délka řádku / n_phases, dopočítaná z reálné
+    délky řádku, ne natvrdo) — stejný princip jako v EFM_csv.py /
+    EFM_csv_OLD.py. Pro OLD mlýnek (1 perioda/řádek) je n_phases=1.
 
     Vzorkování je mechanicky prakticky konstantní, ale syrové Linuxové
     časové značky řádků mají vlastní jitter (chodí v dávkách po několika
@@ -145,7 +181,7 @@ def load_efm_window(log_path: Path, t_start: float, t_end: float, phase_indices=
             if len(row) < 2:
                 continue
             try:
-                t = float(row[0])
+                t = float(row[0]) + efm_offset
                 samples = [float(x) for x in row[1:]]
             except ValueError:
                 continue
@@ -155,7 +191,7 @@ def load_efm_window(log_path: Path, t_start: float, t_end: float, phase_indices=
             row_samples.append(samples)
 
     if not timestamps:
-        return np.array([]), np.array([]), np.array([], dtype=int)
+        return np.array([]), np.array([]), np.array([], dtype=int), None
 
     ts = np.array(timestamps, dtype=np.float64)
     row_lens = np.array([len(s) for s in row_samples])
@@ -171,13 +207,15 @@ def load_efm_window(log_path: Path, t_start: float, t_end: float, phase_indices=
     wave_ts = t0 + dt * np.arange(1, len(wave) + 1)
 
     highlight_idx = np.array([
-        row_offset[i] + p
+        row_offset[i] + first_idx + k * (row_lens[i] // n_phases)
         for i in range(len(ts))
-        for p in phase_indices
-        if p < row_lens[i]
+        for k in range(n_phases)
+        if first_idx + k * (row_lens[i] // n_phases) < row_lens[i]
     ], dtype=int)
 
-    return wave_ts, wave, highlight_idx
+    fast = compute_fast_component(row_samples, row_offset, len(wave)) if compute_fast else None
+
+    return wave_ts, wave, highlight_idx, fast
 
 
 def make_efm_strip(wave_ts, wave, highlight_idx, t_start, t_end, width, strip_height):
@@ -252,7 +290,7 @@ def process_video(video_path: Path, efm_path: Path, args) -> int:
           f'{datetime.fromtimestamp(t_end, timezone.utc)} UTC')
 
     print(f'EFM log: {efm_path.name}')
-    wave_ts, wave, highlight_idx = load_efm_window(efm_path, t_start, t_end, PHASE_INDICES)
+    wave_ts, wave, highlight_idx, _ = load_efm_window(efm_path, t_start, t_end, N_PHASES, FIRST_IDX)
     print(f'  {len(wave)} vzorků v okně')
     if len(wave) == 0:
         print('  varování: v tomto okně nejsou žádná EFM data — zkontroluj '

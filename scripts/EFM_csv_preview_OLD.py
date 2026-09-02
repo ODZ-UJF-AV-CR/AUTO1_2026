@@ -38,6 +38,9 @@ parser.add_argument("--start", default=None, help="Začátek okna (Unix ts nebo 
 parser.add_argument("--end",   default=None, help="Konec okna (Unix ts nebo ISO)")
 parser.add_argument("--points", type=int, default=4000,
                     help="Cílový počet bodů waveformu v náhledu (výchozí: 4000)")
+parser.add_argument("--linthresh", type=float, default=None,
+                    help="Šířka lineárního pásma kolem nuly pro symlog osu Y "
+                         "(výchozí: automaticky z dat)")
 args, _ = parser.parse_known_args()
 
 CSV_FILE = args.csv_file
@@ -141,20 +144,67 @@ def minmax_decimate(x, y, n_out):
 wave_dt_ds, wave_ds = minmax_decimate(wave_dt, wave, PREVIEW_POINTS)
 print(f"Náhled: {len(wave)} → {len(wave_ds)} bodů (min/max decimace)")
 
+# waveform kmitá kolem nuly (polarita pole) → symlog místo obyčejného log,
+# aby se nezahodila záporná polovina dat
+abs_wave = np.abs(wave)
+linthresh = args.linthresh if args.linthresh is not None else max(np.percentile(abs_wave, 1), 1e-9)
+#print(f"Y osa: symlog, linthresh={linthresh:.3g}")
+
+# %%
+# Boxcar průměr s pevnou šířkou (v počtu vzorků) periodickou složku
+# nevynuluje spolehlivě — perioda mlýnku není čistá sinusoida a její délka
+# navíc mechanicky trochu kolísá řádek od řádku (row_lens), takže pevně
+# široký filtr je vždy o kousek mimo a nechává "duchy" tvaru periody.
+#
+# Místo toho se od každé periody (řádku) odečte tvar PŘEDCHOZÍ periody,
+# obě přeškálované na stejnou fázovou mřížku 0..1 (lineární interpolace).
+# Tohle funguje nezávisle na tvaru vlny (nemusí být sinusoida) a je odolné
+# vůči kolísání délky periody — porovnává se perioda s periodou, ne pevný
+# počet vzorků. Genuinní rychlé události (výboje) naruší periodicitu mezi
+# sousedními cykly a zůstanou jako špičky; opakující se tvar periody se
+# odečte pryč.
+fast = np.zeros_like(wave)
+prev_row = None
+for i, samples in enumerate(row_samples):
+    cur = np.asarray(samples, dtype=np.float64)
+    if prev_row is not None and len(prev_row) > 1 and len(cur) > 1:
+        phase_prev = np.linspace(0, 1, len(prev_row))
+        phase_cur = np.linspace(0, 1, len(cur))
+        prev_resampled = np.interp(phase_cur, phase_prev, prev_row)
+        fast[row_offset[i]:row_offset[i] + len(cur)] = cur - prev_resampled
+    prev_row = cur
+
+wave_dt_ds2, fast_ds = minmax_decimate(wave_dt, fast, PREVIEW_POINTS)
+
 # %%
 fig, ax = plt.subplots(figsize=(14, 6))
+ax2 = ax.twinx()
+ax.set_zorder(ax2.get_zorder() + 1)  # waveform (ax) v popředí
+ax.patch.set_visible(False)
+
 ax.plot(wave_dt_ds, wave_ds,
         linewidth=0.4,
-        color="gray", label="Waveform (náhled)")
+        color="tab:blue", label="Waveform (náhled)")
 ax.plot(wave_dt[highlight_idx], wave[highlight_idx],
-        '-', linewidth=1, markersize=2,
+        '-', linewidth=1, markersize=2, color='red',
         label=f"Phase samples (idx={phase_indices})")
 ax.set_xlabel("UTC time")
 ax.set_ylabel("Waveform [ADU]")
+#ax.set_yscale('symlog', linthresh=linthresh)
 ax.grid(True, alpha=0.3)
+
+'''
+ax2.plot(wave_dt_ds2, fast_ds,
+        linewidth=0.6, alpha=0.7,
+        color="tab:blue", label="Fast (rozdíl proti předchozí periodě)")
+ax2.set_ylabel("Fast [ADU]", color="tab:red")
+ax2.tick_params(axis='y', labelcolor="tab:red")
+'''
 ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M:%S.%f'))
 fig.autofmt_xdate()
-ax.legend(loc="upper right")
+lines1, labels1 = ax.get_legend_handles_labels()
+lines2, labels2 = ax2.get_legend_handles_labels()
+ax.legend(lines1 + lines2, labels1 + labels2, loc="upper right")
 plt.title(Path(CSV_FILE).name + " (náhled)")
 plt.tight_layout()
 plt.show()

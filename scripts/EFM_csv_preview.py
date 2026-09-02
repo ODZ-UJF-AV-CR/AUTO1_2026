@@ -141,9 +141,9 @@ print(f"Náhled: {len(wave)} → {len(wave_ds)} bodů (min/max decimace)")
 fig, ax = plt.subplots(figsize=(14, 6))
 ax.plot(wave_dt_ds, wave_ds,
         linewidth=0.4,
-        color="gray", label="Waveform (náhled)")
+        color="tab:blue", label="Waveform (náhled)")
 ax.plot(wave_dt[highlight_idx], wave[highlight_idx],
-        '-', linewidth=1, markersize=2,
+        '-', linewidth=1, markersize=2, color='red',
         label=f"Phase samples (idx={phase_indices})")
 ax.set_xlabel("UTC time")
 ax.set_ylabel("Waveform [ADU]")
