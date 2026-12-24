@@ -50,8 +50,16 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R * np.arcsin(np.sqrt(a))
 
 
-def load_efm_phase(log_path, t_start, t_end, n_phases, first_idx, efm_offset):
-    """Vrátí (časy [unix s], hodnoty) fázových referenčních bodů v [t_start, t_end]."""
+def load_efm(log_path, t_start, t_end, n_phases, first_idx, efm_offset, fit_margin=30.0):
+    """
+    Vrátí (wave_ts, wave, phase_idx) — časy [unix s] a hodnoty všech vzorků
+    v [t_start, t_end] a indexy fázových referenčních bodů do wave.
+
+    Vzorky se umístí na ekvidistantní osu z lineárního fitu počtu přijatých
+    vzorků proti časové značce řádku (jitter značek se zprůměruje). Fit běží
+    přes okno rozšířené o fit_margin [s] na obě strany, aby byl přesný i
+    pro krátká okna.
+    """
     ts, row_samples = [], []
     with open(log_path, newline='') as f:
         for row in csv.reader(f):
@@ -59,14 +67,18 @@ def load_efm_phase(log_path, t_start, t_end, n_phases, first_idx, efm_offset):
                 continue
             try:
                 t = float(row[0]) + efm_offset
+            except ValueError:
+                continue
+            if not (t_start - fit_margin <= t <= t_end + fit_margin):
+                continue
+            try:
                 samples = [float(x) for x in row[1:]]
             except ValueError:
                 continue
-            if t_start <= t <= t_end:
-                ts.append(t)
-                row_samples.append(samples)
+            ts.append(t)
+            row_samples.append(samples)
     if not ts:
-        return np.array([]), np.array([])
+        return np.array([]), np.array([]), np.array([], dtype=int)
 
     ts = np.array(ts)
     row_lens = np.array([len(s) for s in row_samples])
@@ -77,16 +89,23 @@ def load_efm_phase(log_path, t_start, t_end, n_phases, first_idx, efm_offset):
     else:
         dt, t0 = 1e-3, ts[0]
 
-    idx, val = [], []
-    for i, samples in enumerate(row_samples):
-        period = row_lens[i] // n_phases
-        for k in range(n_phases):
-            j = first_idx + k * period
-            if j < row_lens[i]:
-                idx.append(row_offset[i] + j)
-                val.append(samples[j])
-    idx = np.array(idx)
-    return t0 + dt * (idx + 1), np.array(val)
+    wave = np.concatenate(row_samples)
+    wave_ts = t0 + dt * np.arange(1, len(wave) + 1)
+    phase_idx = np.array([row_offset[i] + first_idx + k * (row_lens[i] // n_phases)
+                          for i in range(len(ts)) for k in range(n_phases)
+                          if first_idx + k * (row_lens[i] // n_phases) < row_lens[i]], dtype=int)
+
+    keep = (wave_ts >= t_start) & (wave_ts <= t_end)
+    new_index = np.cumsum(keep) - 1
+    phase_idx = new_index[phase_idx[keep[phase_idx]]]
+    return wave_ts[keep], wave[keep], phase_idx
+
+
+def load_efm_phase(log_path, t_start, t_end, n_phases, first_idx, efm_offset, fit_margin=30.0):
+    """Vrátí (časy [unix s], hodnoty) fázových referenčních bodů v [t_start, t_end]."""
+    wave_ts, wave, idx = load_efm(log_path, t_start, t_end, n_phases, first_idx,
+                                  efm_offset, fit_margin)
+    return wave_ts[idx], wave[idx]
 
 
 def load_entln(entln_dir, t_start_dt, t_end_dt, car_lat, car_lon, max_dist_km):
